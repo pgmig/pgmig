@@ -3,8 +3,8 @@ package pgmig
 import (
 	"context"
 
-	"github.com/jackc/pgconn"
-	"github.com/jackc/pgx/v4"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Connect makes connect to DB and returns ins handle
@@ -18,7 +18,6 @@ func (mig *Migrator) Connect(ctx context.Context, dsn string) (*pgx.Conn, error)
 		mig.ProcessNotice(n.Code, n.Message, n.Detail)
 	}
 
-	// TODO: statement_cache_mode = "describe"
-	config.BuildStatementCache = nil // disable stmt cache for `reinit pgmig`
+	// pgx v5 has no statement cache for a single connection, so `reinit pgmig` works as expected
 	return pgx.ConnectConfig(ctx, config)
 }

@@ -7,11 +7,11 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/wojas/genericr"
-	"github.com/go-logr/logr"
 
-	"github.com/jackc/pgconn"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func ExampleMigrator_PrintMessages() {

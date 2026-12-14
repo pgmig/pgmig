@@ -4,7 +4,8 @@ import (
 	"context"
 	"crypto/md5"
 	"fmt"
-	"io/ioutil"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,8 +14,8 @@ import (
 	"sync"
 
 	"github.com/go-logr/logr"
-	"github.com/jackc/pgconn"
-	"github.com/jackc/pgx/v4"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mattn/go-isatty"
 	"github.com/pkg/errors"
 
@@ -58,7 +59,7 @@ type Migrator struct {
 	Config      *Config
 	Root        string
 	Log         logr.Logger
-	FS          FileSystem
+	FS          fs.FS //FileSystem
 	IsTerminal  bool
 	doRollback  bool
 	installed   bool
@@ -166,7 +167,7 @@ func (mig *Migrator) Run(tx pgx.Tx, command string, packages []string) (*bool, e
 		// drop, init
 		files, err = mig.lookupFiles(CmdDrop, empty, empty, empty, true, packages)
 		if err != nil {
-			return &rv, nil
+			return &rv, err
 		}
 		files1, err1 := mig.lookupFiles(CmdInit, cfg.InitIncludes, cfg.NewIncludes, cfg.OnceIncludes, false, packages)
 		if err1 != nil {
@@ -209,9 +210,6 @@ func (mig *Migrator) Run(tx pgx.Tx, command string, packages []string) (*bool, e
 		rv = false
 	} else {
 		rv = true
-	}
-	if err != nil {
-		return &rv, errors.Wrap(err, "End work error")
 	}
 	return &rv, nil
 }
@@ -300,7 +298,7 @@ func (mig *Migrator) execFile(tx pgx.Tx, pkgRoot, pkgName string, file fileDef) 
 	}
 	defer fh.Close()
 
-	s, err := ioutil.ReadAll(fh)
+	s, err := io.ReadAll(fh)
 	if err != nil {
 		return errors.Wrap(err, "Reading "+f)
 	}
@@ -362,7 +360,7 @@ func (mig *Migrator) lookupFiles(op string, masks []string, initMasks []string, 
 			continue
 		}
 		mig.Log.V(1).Info("Looking in pkg for masks", "pkg", pkg, "masks", masks)
-		err = mig.FS.Walk(root, mig.walkerFunc(masks, initMasks, onceMasks, &files))
+		err = fs.WalkDir(mig.FS, root, mig.walkerFunc(masks, initMasks, onceMasks, &files))
 		if err != nil {
 			return rv, errors.Wrap(err, "Walk error")
 		}
@@ -414,18 +412,18 @@ func (mig *Migrator) ProcessNotice(code, message, detail string) {
 }
 
 // walkerFunc walks throush filesystem and return list of files to run
-func (mig *Migrator) walkerFunc(mask []string, initMasks []string, onceMasks []string, files *[]fileDef) func(path string, f os.FileInfo, err error) error {
-	return func(path string, f os.FileInfo, err error) error {
+func (mig *Migrator) walkerFunc(mask []string, initMasks []string, onceMasks []string, files *[]fileDef) func(path string, d fs.DirEntry, err error) error {
+	return func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if f.IsDir() {
+		if d.IsDir() {
 			return nil
 		}
 		var matched bool
 		for _, m := range mask {
-			if m[0] == byte(33) { // "!"
-				matchedExclude, err := filepath.Match(m[1:], f.Name())
+			if len(m) > 0 && m[0] == byte(33) { // "!"
+				matchedExclude, err := filepath.Match(m[1:], d.Name())
 				if err != nil {
 					return err
 				}
@@ -433,7 +431,7 @@ func (mig *Migrator) walkerFunc(mask []string, initMasks []string, onceMasks []s
 					return nil
 				}
 			} else if !matched {
-				matched, err = filepath.Match(m, f.Name())
+				matched, err = filepath.Match(m, d.Name())
 				if err != nil {
 					return err
 				}
@@ -443,9 +441,9 @@ func (mig *Migrator) walkerFunc(mask []string, initMasks []string, onceMasks []s
 			return nil
 		}
 
-		def := fileDef{Name: f.Name()}
+		def := fileDef{Name: d.Name()}
 		for _, m := range initMasks {
-			matched, err = filepath.Match(m, f.Name())
+			matched, err = filepath.Match(m, d.Name())
 			if err != nil {
 				return err
 			}
@@ -455,7 +453,7 @@ func (mig *Migrator) walkerFunc(mask []string, initMasks []string, onceMasks []s
 			}
 		}
 		for _, m := range onceMasks {
-			matched, err = filepath.Match(m, f.Name())
+			matched, err = filepath.Match(m, d.Name())
 			if err != nil {
 				return err
 			}
@@ -514,10 +512,10 @@ func (mig *Migrator) setVars(tx pgx.Tx) error {
 // queryValue fills rv with single valued SQL result if present
 func queryValue(tx pgx.Tx, rv interface{}, sql string, arguments ...interface{}) error {
 	rows, err := tx.Query(context.Background(), sql, arguments...)
-	defer func() { rows.Close() }()
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	if rows.Next() {
 		err = rows.Scan(rv)
 		if err != nil {

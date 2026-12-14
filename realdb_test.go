@@ -4,8 +4,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/stretchr/testify/require"
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
 	"github.com/wojas/genericr"
 )
 

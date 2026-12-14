@@ -2,18 +2,17 @@ package main
 
 //go:generate gitinfo ../../sql/pgmig
 
-// embedFS by https://github.com/growler/go-imbed
-//go:generate go-imbed -union-fs -no-http-handler ../../sql internal/sql
-
 import (
 	"context"
+	"os"
 	"sync"
 
-	"github.com/jackc/pgx/v4"
+	"github.com/jackc/pgx/v5"
 	// TODO	"github.com/jackc/pgx/v4/log/logrusadapter"
+	"github.com/LeKovr/unionfs"
 
 	"github.com/pgmig/pgmig"
-	"github.com/pgmig/pgmig/cmd/pgmig/internal/sql"
+	"github.com/pgmig/pgmig/sql"
 )
 
 // Config holds all config vars
@@ -38,13 +37,6 @@ var version = "0.0-dev"
 // SQLRoot hardcoded in go:generate
 const SQLRoot = "sql"
 
-// pgmigFileSystem used for conversion from sql.FileSystem to pgmig.FileSystem
-type pgmigFileSystem struct {
-	sql.FileSystem
-}
-
-func (fs pgmigFileSystem) Open(name string) (pgmig.File, error) { return fs.FileSystem.Open(name) }
-
 // Run app and exit via given exitFunc
 func Run(exitFunc func(code int)) {
 	cfg, err := SetupConfig()
@@ -55,14 +47,10 @@ func Run(exitFunc func(code int)) {
 		return
 	}
 
-	fs, e := sql.NewUnionFS(SQLRoot)
-	if e != nil {
-		err = e
-		return
-	}
+	staticFS := unionfs.FS{os.DirFS(SQLRoot), sql.New()}
 
 	cfg.Mig.GitInfo.Root = SQLRoot
-	mig := pgmig.New(log, cfg.Mig, pgmigFileSystem{fs}, "")
+	mig := pgmig.New(log, cfg.Mig, staticFS, "")
 
 	ctx := context.Background()
 	dbh, e := mig.Connect(ctx, cfg.DSN)
@@ -96,7 +84,7 @@ func Run(exitFunc func(code int)) {
 	}
 	close(mig.MessageChan)
 	wg.Wait()
-	if err == nil || err != pgx.ErrTxClosed { // shutdown shows error otherwise
+	if err == nil { // Shutdown shows error otherwise
 		log.Info("Saved", "commit", *commit)
 	}
 }

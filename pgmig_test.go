@@ -1,4 +1,4 @@
-//go:generate mockgen -destination=generated_mock_test.go -package pgmig github.com/jackc/pgx/v4 Tx,Rows
+//go:generate mockgen -destination=generated_mock_test.go -package pgmig github.com/jackc/pgx/v5 Tx,Rows
 
 package pgmig
 
@@ -7,15 +7,16 @@ import (
 	"crypto/md5"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"io"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/pgmig/gitinfo"
 
+	"github.com/go-logr/logr"
 	"github.com/golang/mock/gomock"
 	"github.com/wojas/genericr"
-	"github.com/go-logr/logr"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -23,7 +24,7 @@ import (
 
 	"github.com/jessevdk/go-flags"
 
-	"github.com/jackc/pgconn"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type ServerSuite struct {
@@ -122,7 +123,7 @@ func content(t *testing.T, mig *Migrator, file string) []byte {
 	}
 	defer fh.Close()
 
-	s, err := ioutil.ReadAll(fh)
+	s, err := io.ReadAll(fh)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +140,7 @@ func content(t *testing.T, mig *Migrator, file string) []byte {
 
 func helperLoadJSON(t *testing.T, name string, data interface{}) {
 	path := filepath.Join("testdata", name+".json") // relative path
-	bytes, err := ioutil.ReadFile(path)
+	bytes, err := os.ReadFile(path)
 	require.NoError(t, err)
 	err = json.Unmarshal(bytes, &data)
 	require.NoError(t, err)

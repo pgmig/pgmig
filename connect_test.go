@@ -5,9 +5,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/wojas/genericr"
-	"github.com/go-logr/logr"
 )
 
 func TestConnect(t *testing.T) {
