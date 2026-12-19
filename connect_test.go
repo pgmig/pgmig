@@ -1,23 +1,19 @@
 package pgmig
 
 import (
-	//"os"
 	"context"
+	"log/slog"
+	"os"
 	"testing"
 
-	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
-	"github.com/wojas/genericr"
 )
 
 func TestConnect(t *testing.T) {
 
 	dsn := "postgres://jack:secret@localhost:2/mydb"
-	sink := genericr.New(func(e genericr.Entry) {
-		t.Log(e.String())
-	})
-	log := logr.New(sink)
-	mig := New(log, Config{}, nil, "")
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	mig := New(log, Config{}, nil)
 	ctx := context.Background()
 	_, err := mig.Connect(ctx, dsn)
 	assert.NotNil(t, err)

@@ -1,25 +1,19 @@
 package pgmig
 
 import (
-	//"os"
-	"fmt"
+	"log/slog"
 	"os"
 	"sync"
 	"testing"
 
-	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
-	"github.com/wojas/genericr"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func ExampleMigrator_PrintMessages() {
-	sink := genericr.New(func(e genericr.Entry) {
-		fmt.Fprintln(os.Stderr, e.String())
-	})
-	log := logr.New(sink)
-	mig := New(log, Config{}, nil, "")
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	mig := New(log, Config{}, nil)
 	mig.IsTerminal = false
 	mig.MessageChan = make(chan interface{}, 50)
 

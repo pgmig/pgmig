@@ -77,7 +77,7 @@ func (mig *Migrator) PrintMessages(wg *sync.WaitGroup) {
 			fmt.Printf(">> %T\n", m)
 		}
 	}
-	mig.Log.V(1).Info("MessageChan closed")
+	mig.Log.Debug("MessageChan closed")
 	wg.Done()
 }
 

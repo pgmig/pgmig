@@ -3,3 +3,4 @@
 TODO*
 coverage.*
 gitinfo.json
+!testdata/**/gitinfo.json

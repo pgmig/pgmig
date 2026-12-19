@@ -5,143 +5,179 @@ package pgmig
 import (
 	"context"
 	"crypto/md5"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
+	"io/fs"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"testing/fstest"
 
-	"github.com/pgmig/gitinfo"
-
-	"github.com/go-logr/logr"
+	"github.com/LeKovr/go-kit/config"
 	"github.com/golang/mock/gomock"
-	"github.com/wojas/genericr"
-
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"github.com/stretchr/testify/suite"
-
-	"github.com/jessevdk/go-flags"
-
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/require"
 )
 
-type ServerSuite struct {
-	suite.Suite
-	cfg Config
-	srv *Migrator
+type row func(...any) error
+
+func (r row) Scan(dst ...any) error { return r(dst...) }
+
+var noRow = row(func(...any) error { return pgx.ErrNoRows })
+
+func migrator(t *testing.T, root string, embedded fs.FS) (*Migrator, *MockTx) {
+	t.Helper()
+	cfg, err := config.Defaults(Config{Root: root})
+	require.NoError(t, err)
+	m := New(slog.Default(), cfg, embedded)
+	m.MessageChan = make(chan any, 100)
+	tx := NewMockTx(gomock.NewController(t))
+	return m, tx
 }
 
-func (ss *ServerSuite) SetupSuite() {
-
-	// Fill config with default values
-	p := flags.NewParser(&ss.cfg, flags.Default|flags.IgnoreUnknown)
-	_, err := p.Parse()
-	require.NoError(ss.T(), err)
-
-	sink := genericr.New(func(e genericr.Entry) {
-		ss.T().Log(e.String())
-	})
-	log := logr.New(sink)
-
-	ctrl := gomock.NewController(ss.T())
-	defer ctrl.Finish()
-	ss.srv = New(log, ss.cfg, defaultFS{}, "testdata")
+func writeFile(t *testing.T, root, name, value string) {
+	t.Helper()
+	filename := filepath.Join(root, name)
+	require.NoError(t, os.MkdirAll(filepath.Dir(filename), 0755))
+	require.NoError(t, os.WriteFile(filename, []byte(value), 0644))
 }
 
-func TestSuite(t *testing.T) {
+const (
+	before = "SELECT pgmig.pkg_op_before(a_op => $1, a_code => $2, a_version => $3, a_repo => $4)"
+	after  = "SELECT pgmig.pkg_op_after(a_op => $1, a_code => $2, a_version => $3, a_repo => $4)"
+)
 
-	myTest := &ServerSuite{}
-	suite.Run(t, myTest)
-
-}
-
-func (ss *ServerSuite) TestRun() {
-	ctx := context.Background()
-
-	ctrl := gomock.NewController(ss.T())
-	defer ctrl.Finish()
-	tx := NewMockTx(ctrl)
-
-	rv := NewMockRows(ctrl)
-	rv.EXPECT().Next().Return(false)
-	rv.EXPECT().Close()
-	rv.EXPECT().Next()
-	rv.EXPECT().Close()
-
-	ct0 := pgconn.CommandTag{} // {0, ' ', 0}
-	//fmt.Println(ct0)
-	mig := ss.srv
-
-	cf := func(file string) string {
-		return string(content(ss.T(), mig, file))
+func TestDiskPackage(t *testing.T) {
+	ctx := t.Context()
+	m, tx := migrator(t, "testdata", nil)
+	content := func(file string) string {
+		data, err := os.ReadFile("testdata/a/" + file)
+		require.NoError(t, err)
+		return string(data)
 	}
-	gi := gitinfo.GitInfo{}
-	helperLoadJSON(ss.T(), "a/gitinfo", &gi)
+	const version, repo = "v0.35.0-4-g9b647b2", "git@github.com:pgmig/pgmig.git"
 	ex := tx.EXPECT()
 	gomock.InOrder(
-		ex.Query(ctx, SQLPgMigExists, "pgmig", "pkg").Return(rv, nil),
-		ex.Exec(ctx, fmt.Sprintf(SQLPkgOp, CorePackage, mig.Config.HookBefore), "init", "a", gi.Version, gi.Repository).Return(ct0, nil),
-		ex.Exec(ctx, cf("a/00_init.sql")),
-		ex.Exec(ctx, cf("a/01_ddl.sql")),
-		ex.Exec(ctx, cf("a/02_ddl.test.sql")),
-		ex.Query(ctx, fmt.Sprintf(SQLScriptProtected, CorePackage, mig.Config.ScriptProtected), "a", "03.once.sql").Return(rv, nil),
-		ex.Exec(ctx, fmt.Sprintf(SQLScriptProtect, CorePackage, mig.Config.ScriptProtect), "a", "03.once.sql", fmt.Sprintf("%x", md5.Sum(content(ss.T(), mig, "a/03.once.sql")))),
-		ex.Exec(ctx, cf("a/03.once.sql")),
-		ex.Exec(ctx, cf("a/04.new.sql")),
-		ex.Exec(ctx, fmt.Sprintf(SQLPkgOp, CorePackage, mig.Config.HookAfter), "init", "a", gi.Version, gi.Repository),
+		ex.QueryRow(ctx, SQLPgMigExists, "pgmig", "pkg").Return(noRow),
+		ex.Exec(ctx, before, "init", "a", version, repo),
+		ex.Exec(ctx, content("00_init.sql")),
+		ex.Exec(ctx, content("01_ddl.sql")),
+		ex.Exec(ctx, content("02_ddl.test.sql")),
+		ex.QueryRow(ctx, fmt.Sprintf(SQLScriptProtected, "pgmig", "script_protected"), "a", "03.once.sql").Return(noRow),
+		ex.Exec(ctx, fmt.Sprintf(SQLScriptProtect, "pgmig", "script_protect"), "a", "03.once.sql", fmt.Sprintf("%x", md5.Sum([]byte(content("03.once.sql"))))),
+		ex.Exec(ctx, content("03.once.sql")),
+		ex.Exec(ctx, content("04.new.sql")),
+		ex.Exec(ctx, after, "init", "a", version, repo),
 	)
-	mig.MessageChan = make(chan interface{}, 8)
-	commit, err := mig.Run(tx, "init", []string{"a"}) // []string{"a", "b"})
-	close(mig.MessageChan)
-	//	ss.printLogs()
-	assert.Nil(ss.T(), err)
-	assert.Equal(ss.T(), *commit, true)
-	got := []interface{}{}
-	for s := range mig.MessageChan {
-		got = append(got, s)
+	commit, err := m.Run(ctx, tx, CmdInit, []string{"a"})
+	require.NoError(t, err)
+	require.True(t, commit)
+	close(m.MessageChan)
+	var got []any
+	for msg := range m.MessageChan {
+		got = append(got, msg)
 	}
-	want := []interface{}{
-		&Status{Exists: false},
-		&Op{Pkg: "a", Op: "init"},
-		&NewVersion{Version: gi.Version, Repo: gi.Repository},
-		&RunFile{Name: "00_init.sql"},
-		&RunFile{Name: "01_ddl.sql"},
-		&RunFile{Name: "02_ddl.test.sql"},
-		&RunFile{Name: "03.once.sql"},
-		&RunFile{Name: "04.new.sql"},
-	}
-	assert.Equal(ss.T(), got, want)
+	require.Equal(t, []any{
+		&Status{}, &Op{Pkg: "a", Op: "init"}, &NewVersion{Version: version, Repo: repo},
+		&RunFile{Name: "00_init.sql"}, &RunFile{Name: "01_ddl.sql"}, &RunFile{Name: "02_ddl.test.sql"},
+		&RunFile{Name: "03.once.sql"}, &RunFile{Name: "04.new.sql"},
+	}, got)
 }
 
-func content(t *testing.T, mig *Migrator, file string) []byte {
-	f := filepath.Join(mig.Root, file)
-	fh, err := mig.FS.Open(f)
-	if err != nil {
-		t.Fatal(err)
+func TestExternalFiles(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	base := fstest.MapFS{
+		"p/gitinfo.json": {Data: []byte(`{"package":"p","version":"v1"}`)},
+		"p/01.sql":       {Data: []byte("base")},
+		"p/02.sql":       {Data: []byte("same")},
 	}
-	defer fh.Close()
-
-	s, err := io.ReadAll(fh)
-	if err != nil {
-		t.Fatal(err)
+	for file, data := range map[string]string{
+		"p/02.sql": "same", "p/03.new.sql": "skip new", "p/04.once.sql": "skip once",
+		"p/custom/01.sql": "added", "p/gitinfo.json": `{"package":"p","version":"v2"}`,
+	} {
+		writeFile(t, root, file, data)
 	}
-	return s
+	require.NoError(t, os.Mkdir(filepath.Join(root, "p", "empty"), 0755))
+	m, tx := migrator(t, root, base)
+	ex := tx.EXPECT()
+	gomock.InOrder(
+		ex.QueryRow(ctx, SQLPgMigExists, "pgmig", "pkg").Return(row(func(args ...any) error { *args[0].(*bool) = true; return nil })),
+		ex.QueryRow(ctx, "SELECT pgmig.pkg_version($1)", "p").Return(row(func(args ...any) error { *args[0].(*string) = "v1"; return nil })),
+		ex.Exec(ctx, before, "init", "p", "v2", ""),
+		ex.Exec(ctx, "base"), ex.Exec(ctx, "same"),
+		ex.QueryRow(ctx, fmt.Sprintf(SQLScriptProtected, "pgmig", "script_protected"), "p", "04.once.sql").Return(row(func(args ...any) error { *args[0].(**string) = new("old"); return nil })),
+		ex.Exec(ctx, "added"),
+		ex.Exec(ctx, after, "init", "p", "v2", ""),
+		ex.Exec(ctx, SQLLogExternalFiles, "p", []string{"02.sql", "custom/01.sql"}),
+	)
+	commit, err := m.Run(ctx, tx, CmdInit, []string{"p"})
+	require.NoError(t, err)
+	require.True(t, commit)
 }
 
-/*
-   t.Parallel()
-
-        config, err := pgconn.ParseConfig(os.Getenv("PGX_TEST_CONN_STRING"))
-        require.NoError(t, err)
-
-*/
-
-func helperLoadJSON(t *testing.T, name string, data interface{}) {
-	path := filepath.Join("testdata", name+".json") // relative path
-	bytes, err := os.ReadFile(path)
+func TestMetadata(t *testing.T) {
+	root := t.TempDir()
+	base := fstest.MapFS{
+		"p/gitinfo.json": {Data: []byte(`{"package":"p","version":"embedded"}`)},
+		"missing/01.sql": {},
+	}
+	s := newSources(Config{Root: root, GitBin: "no-such-git"}, base)
+	ctx := t.Context()
+	info, embedded, err := s.metadata(ctx, "p")
 	require.NoError(t, err)
-	err = json.Unmarshal(bytes, &data)
+	require.True(t, embedded)
+	require.Equal(t, "embedded", info.Version)
+	for _, bad := range []string{"{", `{"package":"q","version":"v1"}`} {
+		writeFile(t, root, "p/gitinfo.json", bad)
+		_, _, err = s.metadata(ctx, "p")
+		require.Error(t, err)
+	}
+	_, _, err = s.metadata(ctx, "missing")
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	writeFile(t, root, "disk/gitinfo.json", `{"package":"disk","version":"v3"}`)
+	info, embedded, err = s.metadata(ctx, "disk")
 	require.NoError(t, err)
+	require.False(t, embedded)
+	require.Equal(t, "v3", info.Version)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, err = s.metadata(canceled, "p")
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestParentGit(t *testing.T) {
+	dir := t.TempDir()
+	for _, args := range [][]string{{"init", "-q"}, {"-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "test"}, {"tag", "v1.2"}} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	root := filepath.Join(dir, "sql")
+	writeFile(t, root, "p/01.sql", "select 1")
+	s := newSources(Config{Root: root}, nil)
+	info, embedded, err := s.metadata(t.Context(), "p")
+	require.NoError(t, err)
+	require.False(t, embedded)
+	require.Equal(t, "p", info.Package)
+	require.Equal(t, "v1.2", info.Version)
+	require.NoFileExists(t, filepath.Join(root, "p", "gitinfo.json"))
+}
+
+func TestExecutionErrorStopsPackage(t *testing.T) {
+	ctx := t.Context()
+	for _, failure := range []error{errors.New("failed"), &pgconn.PgError{Message: "bad SQL", Position: 1000}} {
+		m, tx := migrator(t, t.TempDir(), fstest.MapFS{"p/01.sql": {Data: []byte("bad")}, "p/02.sql": {}})
+		m.Config.NoHooks = true
+		tx.EXPECT().QueryRow(ctx, SQLPgMigExists, "pgmig", "pkg").Return(noRow)
+		tx.EXPECT().Exec(ctx, "bad").Return(pgconn.CommandTag{}, failure)
+		commit, err := m.Run(ctx, tx, CmdInit, []string{"p"})
+		require.ErrorIs(t, err, failure)
+		require.ErrorContains(t, err, "01.sql")
+		require.False(t, commit)
+	}
 }

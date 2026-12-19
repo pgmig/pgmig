@@ -1,13 +1,12 @@
 //go:build !test
 
-// This file holds code which does not covered by tests
-
 package main
 
 import (
+	"context"
 	"os"
 )
 
 func main() {
-	Run(os.Exit)
+	Run(context.Background(), os.Exit)
 }

@@ -1,90 +1,93 @@
 package main
 
-//go:generate gitinfo ../../sql/pgmig
-
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"os"
 	"sync"
 
+	"github.com/LeKovr/go-kit/config"
+	"github.com/LeKovr/go-kit/slogger"
 	"github.com/jackc/pgx/v5"
-	// TODO	"github.com/jackc/pgx/v4/log/logrusadapter"
-	"github.com/LeKovr/unionfs"
 
 	"github.com/pgmig/pgmig"
 	"github.com/pgmig/pgmig/sql"
 )
 
-// Config holds all config vars
+// Config holds the command line options.
 type Config struct {
-	Flags
-	DSN  string `long:"dsn" default:"" description:"Database URL"`
-	Args struct {
-		//nolint:staticcheck // Multiple struct tag "choice" is allowed
-		Command  string   `choice:"init" choice:"test" choice:"drop" choice:"erase" choice:"reinit" description:"init|test|drop|erase|reinit"`
-		Packages []string `description:"dirnames under SQL sources directory in create order"`
-	} `positional-args:"yes" required:"yes"`
+	config.EnableShowVersion
+	config.EnableConfigDefGen
+	config.EnableConfigDump
+
+	Logger slogger.Config `group:"Logging Options"`
+	DSN    string         `long:"dsn" description:"PostgreSQL connection string (defaults to PG* variables)"`
+	Args   struct {
+		//nolint:staticcheck // go-flags accepts repeated choice tags.
+		Command  string   `choice:"init" choice:"test" choice:"drop" choice:"erase" choice:"reinit" description:"Migration operation"`
+		Packages []string `description:"Package paths relative to the SQL root, in installation order"`
+	} `positional-args:"yes"`
 	Mig pgmig.Config `group:"Migrator Options" namespace:"mig"`
-
-	// SQL packages root. Not used with embedded fs
-	// SQLRoot        string            `long:"sql" default:"sql" description:"SQL sources directory"` // TODO: pkg/*/sql
-
 }
 
-// Actual version value will be set at build time
+// Set by make build.
 var version = "0.0-dev"
 
-// SQLRoot hardcoded in go:generate
-const SQLRoot = "sql"
+// Run releases all resources before passing the exit code to exitFunc.
+func Run(ctx context.Context, exitFunc func(int)) {
+	config.Close(run(ctx, os.Args[1:]), exitFunc)
+}
 
-// Run app and exit via given exitFunc
-func Run(exitFunc func(code int)) {
-	cfg, err := SetupConfig()
-	log := SetupLog(err != nil || cfg.Debug)
-	defer func() { Shutdown(exitFunc, err, log) }()
-	log.Info("pgmig. Postgresql drop/create migrations.", "v", version)
-	if err != nil || cfg.Version {
-		return
+func run(ctx context.Context, args []string) (err error) {
+	config.SetApplicationVersion("pgmig", version)
+	var cfg Config
+	if err := config.Open(&cfg, args...); err != nil {
+		return err
 	}
-
-	staticFS := unionfs.FS{os.DirFS(SQLRoot), sql.New()}
-
-	cfg.Mig.GitInfo.Root = SQLRoot
-	mig := pgmig.New(log, cfg.Mig, staticFS, "")
-
-	ctx := context.Background()
-	dbh, e := mig.Connect(ctx, cfg.DSN)
-	if e != nil {
-		err = e
-		return
+	if cfg.Args.Command == "" || len(cfg.Args.Packages) == 0 {
+		return errors.New("specify an operation and at least one package")
 	}
-	err = dbh.Ping(ctx)
-	if err != nil {
-		log.Error(err, ">>>>>>>>>")
-		return
+	if err := slogger.Setup(cfg.Logger, nil); err != nil {
+		return err
 	}
-	tx, e := dbh.Begin(ctx)
-	if e != nil {
-		err = e
-		return
-	}
-	defer func() {
-		er := tx.Rollback(ctx)
-		if er != nil && er != pgx.ErrTxClosed {
-			mig.Log.Error(er, "Run error")
-		}
-	}()
+	defer func() { err = errors.Join(err, slogger.Close()) }()
 
+	mig := pgmig.New(slog.Default(), cfg.Mig, sql.New())
+	if cfg.Mig.ListOnly {
+		_, err := mig.Run(ctx, nil, cfg.Args.Command, cfg.Args.Packages)
+		return err
+	}
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go mig.PrintMessages(&wg)
-	commit, err := mig.Run(tx, cfg.Args.Command, cfg.Args.Packages)
-	if err == nil && *commit {
-		err = tx.Commit(ctx)
+	defer func() {
+		close(mig.MessageChan)
+		wg.Wait()
+	}()
+
+	db, err := mig.Connect(ctx, cfg.DSN)
+	if err != nil {
+		return err
 	}
-	close(mig.MessageChan)
-	wg.Wait()
-	if err == nil { // Shutdown shows error otherwise
-		log.Info("Saved", "commit", *commit)
+	defer func() { err = errors.Join(err, db.Close(context.WithoutCancel(ctx))) }()
+	return migrate(ctx, db, mig, cfg.Args.Command, cfg.Args.Packages)
+}
+
+func migrate(ctx context.Context, db *pgx.Conn, mig *pgmig.Migrator, command string, packages []string) (err error) {
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return err
 	}
+	defer func() {
+		if e := tx.Rollback(context.WithoutCancel(ctx)); !errors.Is(e, pgx.ErrTxClosed) {
+			err = errors.Join(err, e)
+		}
+	}()
+
+	commit, err := mig.Run(ctx, tx, command, packages)
+	if err != nil || !commit {
+		return err
+	}
+	return tx.Commit(ctx)
 }

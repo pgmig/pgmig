@@ -2,22 +2,35 @@ name: GoTest
 
 on:
   push:
-    branches:
-      - master
-      - main
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
-    permissions:
-      security-events: write
-
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: pgmig_test
+          POSTGRES_DB: pgmig_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d pgmig_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v6
-      - name: Set up Go
-        uses: actions/setup-go@v5
         with:
-          go-version: 1.23
-      - name: Test
-        run: go test -v -tags test ./...
-
+          submodules: true
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Vet, test with PostgreSQL and build
+        env:
+          TEST_DSN_PG: postgres://postgres:pgmig_test@localhost:5432/pgmig_test?sslmode=disable
+        run: make vet test build

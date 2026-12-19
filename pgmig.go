@@ -1,49 +1,42 @@
+// Package pgmig loads PostgreSQL migration packages from disk and embedded files.
 package pgmig
 
 import (
 	"context"
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
-	"path/filepath"
-	"sort"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
-	"github.com/go-logr/logr"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mattn/go-isatty"
-	"github.com/pkg/errors"
 
 	"github.com/pgmig/gitinfo"
 )
-
-// codebeat:disable[TOO_MANY_IVARS]
 
 // Config holds all config vars
 type Config struct {
 	Vars       map[string]string `long:"var" description:"Transaction variable(s)"`
 	VarsPrefix string            `long:"var_prefix" default:"pgmig.var." description:"Transaction variable(s) prefix"`
-	//Command string default check
-	NoCommit bool `long:"nocommit" description:"Do not commit work"`
-	ListOnly bool `long:"listonly" description:"Show file list and exit"` // TODO: --dry-run
-	Debug    bool `long:"debug" description:"Print debug info"`           // TODO: process
-	Quiet    bool `short:"q" long:"quiet" description:"Do not show messages from DB"`
+	NoCommit   bool              `long:"nocommit" description:"Do not commit work"`
+	ListOnly   bool              `long:"listonly" description:"Show file list and exit"`
 
-	// TODO: SearchPath?
-
-	// TODO: Force    bool   `long:"force" description:"Allow erase command"`
 	NoHooks    bool   `long:"nohooks" description:"Do not call before/after hooks"`
-	HookBefore string `long:"hook_before" default:"pkg_op_before" description:"Func called before command for every pkg"`
-	HookAfter  string `long:"hook_after" default:"pkg_op_after" description:"Func called after command for every pkg"`
+	HookBefore string `long:"hook_before" default:"pkg_op_before" description:"Function called before package installation"`
+	HookAfter  string `long:"hook_after" default:"pkg_op_after" description:"Function called after each package operation"`
 
 	PkgVersion string `long:"pkg_version" default:"pkg_version" description:"Func for fetching installed package version"`
 
-	ScriptProtected string `long:"script_protected" default:"script_protected" description:"Func for fetchng md5 of protected script"`
+	ScriptProtected string `long:"script_protected" default:"script_protected" description:"Func for fetching md5 of protected script"`
 	ScriptProtect   string `long:"script_protect" default:"script_protect" description:"Func for saving md5 of protected script"`
 
 	InitIncludes []string `long:"init" default:"*.sql" description:"File masks for init command"`
@@ -51,29 +44,27 @@ type Config struct {
 	NewIncludes  []string `long:"new" default:"*.new.sql" description:"File masks loaded on init if package is new"`
 	OnceIncludes []string `long:"once" default:"*.once.sql" description:"File masks loaded once on init"`
 
-	GitInfo gitinfo.Config `group:"GitInfo Options" namespace:"gi"`
+	Root     string `long:"root" default:"sql" description:"Directory containing SQL packages"`
+	InfoFile string `long:"info-file" default:"gitinfo.json" description:"Package metadata filename"`
+	GitBin   string `long:"gitbin" default:"git" description:"Git executable for packages without metadata"`
 }
 
 // Migrator holds service data
 type Migrator struct {
-	Config      *Config
-	Root        string
-	Log         logr.Logger
-	FS          fs.FS //FileSystem
+	Config  *Config
+	sources sources
+	Log     *slog.Logger
+
 	IsTerminal  bool
 	doRollback  bool
 	installed   bool
 	commitLock  sync.RWMutex
 	cur         int
 	cnt         int
-	MessageChan chan interface{}
+	MessageChan chan any
 }
 
-// codebeat:enable[TOO_MANY_IVARS]
-
 const (
-	// CmdCheck holds name of check command
-	CmdCheck = "check"
 	// CmdInit holds name of init command
 	CmdInit = "init"
 	// CmdTest holds name of test command
@@ -84,8 +75,6 @@ const (
 	CmdErase = "erase"
 	// CmdReInit holds name of reinit (drop+init) command
 	CmdReInit = "reinit"
-	// CmdList holds name of list command
-	// CmdList = "list" // TODO
 
 	// CorePackage is the name of pgmig core package
 	CorePackage = "pgmig"
@@ -108,28 +97,21 @@ const (
 	SQLPkgVersion = "SELECT %s.%s($1)"
 	// SQLPkgOp called before and after running an op
 	SQLPkgOp = "SELECT %s.%s(a_op => $1, a_code => $2, a_version => $3, a_repo => $4)"
+	// SQLLogExternalFiles records the paths for the current installation.
+	SQLLogExternalFiles = "SELECT pgmig.pkg_log_external_files($1, $2)"
 	// SQLScriptProtected checks if file registered in db
 	SQLScriptProtected = "SELECT %s.%s(a_pkg => $1, a_file => $2)"
 	// SQLScriptProtect registers file in db
 	SQLScriptProtect = "SELECT %s.%s(a_pkg => $1, a_file => $2, a_md5 => $3)"
 )
 
-// New creates an Migrator object
-func New(log logr.Logger, cfg Config, fs FileSystem, root string) *Migrator {
-	mig := Migrator{
-		Config:      &cfg,
-		Log:         log,
-		Root:        root,
+// New overlays the packages under cfg.Root on embedded. Pass nil for disk only.
+func New(log *slog.Logger, cfg Config, embedded fs.FS) *Migrator {
+	return &Migrator{
+		Config: &cfg, Log: log, sources: newSources(cfg, embedded),
 		IsTerminal:  isatty.IsTerminal(os.Stdout.Fd()),
-		MessageChan: make(chan interface{}),
+		MessageChan: make(chan any),
 	}
-	if fs == nil {
-		mig.FS = defaultFS{}
-	} else {
-		mig.FS = fs
-	}
-	mig.Log.V(1).Info("CFG", "cfg", cfg)
-	return &mig
 }
 
 type fileDef struct {
@@ -141,244 +123,258 @@ type fileDef struct {
 type pkgDef struct {
 	Name  string
 	Op    string
-	Root  string
 	Files []fileDef
 }
 
-// Run does all work
-func (mig *Migrator) Run(tx pgx.Tx, command string, packages []string) (*bool, error) {
-
-	var files []pkgDef
+// Run executes packages in tx and reports whether the caller should commit.
+// ListOnly needs no transaction. Consume MessageChan while Run is active.
+func (mig *Migrator) Run(ctx context.Context, tx pgx.Tx, command string, packages []string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	cfg := mig.Config
-	empty := []string{}
-	var err error
-	var rv bool
-
+	var ops []pkgDef
 	switch command {
-	case CmdInit:
-		files, err = mig.lookupFiles(command, cfg.InitIncludes, cfg.NewIncludes, cfg.OnceIncludes, false, packages)
-	case CmdTest:
-		files, err = mig.lookupFiles(command, cfg.TestIncludes, empty, empty, false, packages)
-	case CmdDrop:
-		files, err = mig.lookupFiles(command, empty, empty, empty, true, packages)
-	case CmdErase:
-		files, err = mig.lookupFiles(command, empty, empty, empty, true, packages)
-	case CmdReInit:
-		// drop, init
-		files, err = mig.lookupFiles(CmdDrop, empty, empty, empty, true, packages)
-		if err != nil {
-			return &rv, err
-		}
-		files1, err1 := mig.lookupFiles(CmdInit, cfg.InitIncludes, cfg.NewIncludes, cfg.OnceIncludes, false, packages)
-		if err1 != nil {
-			err = err1
-		} else {
-			files = append(files, files1...)
-		}
+	case CmdInit, CmdTest, CmdDrop, CmdErase, CmdReInit:
 	default:
-		return &rv, errors.New("Unknown command " + command)
+		return false, fmt.Errorf("unknown command %q", command)
 	}
-	if err != nil {
-		return &rv, err
+	for _, name := range packages {
+		if name == "." || !fs.ValidPath(name) || strings.Contains(name, `\`) {
+			return false, fmt.Errorf("invalid package path %q", name)
+		}
 	}
-	if len(files) == 0 {
-		mig.Log.Info("No files found")
-		return &rv, nil
+	if command == CmdDrop || command == CmdErase || command == CmdReInit {
+		op := command
+		if command == CmdReInit {
+			op = CmdDrop
+		}
+		for _, name := range slices.Backward(packages) {
+			ops = append(ops, pkgDef{Name: name, Op: op})
+		}
+	}
+	if command == CmdInit || command == CmdReInit || command == CmdTest {
+		for _, name := range packages {
+			pkg, err := mig.lookupFiles(name, command == CmdTest)
+			if err != nil {
+				return false, err
+			}
+			if len(pkg.Files) == 0 {
+				if command == CmdReInit {
+					return false, fmt.Errorf("no init files for %s", name)
+				}
+				mig.Log.Info("No files found", "package", name)
+				continue
+			}
+			ops = append(ops, pkg)
+		}
 	}
 	if cfg.ListOnly {
-		// TODO: formatting
-		fmt.Printf("Files:\n%#v\n", files)
-		return &rv, nil
+		for _, pkg := range ops {
+			fmt.Println(pkg.Op, pkg.Name)
+			for _, file := range pkg.Files {
+				fmt.Println(path.Join(pkg.Name, file.Name))
+			}
+		}
+		return false, nil
 	}
-
-	err = queryValue(tx, &mig.installed, SQLPgMigExists, CorePackage, CoreTable)
-	if err != nil {
-		return &rv, errors.Wrap(err, "Check pgmig")
+	if len(ops) == 0 {
+		return false, nil
 	}
-
+	mig.setNoCommit(false)
+	mig.installed = false
+	if err := queryValue(ctx, tx, &mig.installed, SQLPgMigExists, CorePackage, CoreTable); err != nil {
+		return false, fmt.Errorf("check pgmig: %w", err)
+	}
 	mig.MessageChan <- &Status{Exists: mig.installed}
-	err = mig.execFiles(tx, files)
-	if err != nil {
-		pgErr, ok := err.(*pgconn.PgError)
-		if !ok {
-			return &rv, errors.Wrap(err, "System error")
+	if len(cfg.Vars) > 0 {
+		if err := mig.setVars(ctx, tx); err != nil {
+			return false, err
 		}
-		mig.MessageChan <- pgErr
-		return &rv, nil
 	}
-	if mig.noCommit() || mig.Config.NoCommit || command == CmdTest {
-		rv = false
-	} else {
-		rv = true
+	for _, pkg := range ops {
+		if err := mig.execPackage(ctx, tx, pkg); err != nil {
+			return false, fmt.Errorf("%s %s: %w", pkg.Op, pkg.Name, err)
+		}
 	}
-	return &rv, nil
+	if mig.noCommit() {
+		return false, errors.New("SQL assertions failed")
+	}
+	return !cfg.NoCommit && command != CmdTest, nil
 }
 
-// gitinfoFileSystem used for conversion from pgmig.FileSystem to gitinfo.FileSystem
-type gitinfoFileSystem struct {
-	FileSystem
-}
+func (mig *Migrator) execPackage(ctx context.Context, tx pgx.Tx, pkg pkgDef) error {
+	mig.MessageChan <- &Op{Pkg: pkg.Name, Op: pkg.Op}
+	var version string
+	cfg := mig.Config
+	if mig.installed {
+		if err := queryValue(ctx, tx, &version, fmt.Sprintf(SQLPkgVersion, CorePackage, cfg.PkgVersion), pkg.Name); err != nil {
+			return err
+		}
+		if version != "" {
+			mig.MessageChan <- &Version{Version: version}
+		}
+	}
 
-// Open like http.FileSystem's Open
-func (fs gitinfoFileSystem) Open(name string) (gitinfo.File, error) { return fs.FileSystem.Open(name) }
-
-func (mig *Migrator) execFiles(tx pgx.Tx, pkgs []pkgDef) (err error) {
-	if len(mig.Config.Vars) != 0 {
-		err = mig.setVars(tx)
+	hooks := !cfg.NoHooks && pkg.Op != CmdTest
+	var info gitinfo.Info
+	var embedded bool
+	hook := func(name string) error {
+		_, err := tx.Exec(ctx, fmt.Sprintf(SQLPkgOp, CorePackage, name), pkg.Op, pkg.Name, info.Version, info.Repository)
 		if err != nil {
-			return
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		return nil
+	}
+	if hooks && pkg.Op == CmdInit {
+		var err error
+		info, embedded, err = mig.sources.metadata(ctx, pkg.Name)
+		if err != nil {
+			return err
+		}
+		mig.MessageChan <- &NewVersion{Version: info.Version, Repo: info.Repository}
+		if pkg.Name != CorePackage || version != "" {
+			if err := hook(cfg.HookBefore); err != nil {
+				return err
+			}
 		}
 	}
-	for _, pkg := range pkgs {
-		mig.MessageChan <- &Op{Pkg: pkg.Name, Op: pkg.Op}
-		var installedVersion string
-		if mig.installed {
-			err = queryValue(tx, &installedVersion, fmt.Sprintf(SQLPkgVersion, CorePackage, mig.Config.PkgVersion), pkg.Name)
-			if err != nil {
-				return
-			}
-			if installedVersion != "" {
-				mig.MessageChan <- &Version{Version: installedVersion}
-			}
-		}
-		pkgExists := (installedVersion != "")
 
-		ctx := context.Background()
-		info := &gitinfo.GitInfo{}
-		if !mig.Config.NoHooks && pkg.Op == CmdInit {
-			// hooks enabled
-			if pkg.Op == CmdInit {
-				info, err = gitinfo.New(mig.Log, mig.Config.GitInfo).ReadOrMake(gitinfoFileSystem{mig.FS}, pkg.Root)
-				if err != nil {
-					return
-				}
-				mig.Log.V(1).Info("source git info", "pkg", pkg.Root, "info", info)
-				mig.MessageChan <- &NewVersion{Version: info.Version, Repo: info.Repository}
-
-			}
-			if !(pkg.Name == CorePackage && pkg.Op == CmdInit && !pkgExists) {
-				// this is not "init" for new CorePackage
-				if _, err = tx.Exec(ctx, fmt.Sprintf(SQLPkgOp, CorePackage, mig.Config.HookBefore),
-					pkg.Op, pkg.Name, info.Version, info.Repository); err != nil {
-					return
-				}
-			}
+	var external []string
+	for _, file := range pkg.Files {
+		if file.IfNewPkg && version != "" {
+			continue
 		}
-		for _, file := range pkg.Files {
-			if file.IfNewPkg {
-				if pkgExists {
-					mig.Log.V(1).Info("Skip file because pkg is old", "file", pkg.Name+"/"+file.Name)
-					continue
-				}
-			}
-			err = mig.execFile(tx, pkg.Root, pkg.Name, file)
-			// TODO: if cur != cnt -> warn
+		fromDisk, err := mig.execFile(ctx, tx, pkg.Name, file)
+		if err != nil {
+			return fmt.Errorf("%s: %w", file.Name, err)
 		}
-
-		if !mig.Config.NoHooks && pkg.Op != CmdTest {
-			// hooks enabled and this is not drop/erase for CorePackage
-			if _, err := tx.Exec(ctx, fmt.Sprintf(SQLPkgOp, CorePackage, mig.Config.HookAfter),
-				pkg.Op, pkg.Name, info.Version, info.Repository); err != nil {
-				return errors.Wrap(err, "SQLPkgOpAfter")
-			}
-			if pkg.Name == CorePackage && (pkg.Op == CmdDrop || pkg.Op == CmdErase) {
-				mig.installed = false
-				mig.Log.Info("pgmig is not installed now")
-			}
+		if embedded && fromDisk {
+			external = append(external, file.Name)
+		}
+	}
+	if !hooks {
+		return nil
+	}
+	if err := hook(cfg.HookAfter); err != nil {
+		return err
+	}
+	if pkg.Name == CorePackage {
+		mig.installed = pkg.Op == CmdInit
+	}
+	// The first core installation creates the log row in the after hook.
+	if len(external) > 0 {
+		if _, err := tx.Exec(ctx, SQLLogExternalFiles, pkg.Name, external); err != nil {
+			return fmt.Errorf("record external files: %w", err)
 		}
 	}
 	return nil
 }
 
-func (mig *Migrator) execFile(tx pgx.Tx, pkgRoot, pkgName string, file fileDef) error {
-	f := filepath.Join(pkgRoot, file.Name)
-	fh, err := mig.FS.Open(f)
+// execFile reports a disk override only after the SQL ran successfully.
+func (mig *Migrator) execFile(ctx context.Context, tx pgx.Tx, pkg string, file fileDef) (bool, error) {
+	fh, err := mig.sources.Open(path.Join(pkg, file.Name))
 	if err != nil {
-		return errors.Wrap(err, "Open "+f)
+		return false, err
 	}
-	defer fh.Close()
-
-	s, err := io.ReadAll(fh)
+	data, err := io.ReadAll(fh)
+	err = errors.Join(err, fh.Close())
 	if err != nil {
-		return errors.Wrap(err, "Reading "+f)
+		return false, err
 	}
-
-	ctx := context.Background()
 	if file.IfNewFile {
-		var md5Old *string
-		err := queryValue(tx, &md5Old, fmt.Sprintf(SQLScriptProtected, CorePackage, mig.Config.ScriptProtected),
-			pkgName, file.Name)
-		if err != nil {
-			return errors.Wrap(err, "SQLScriptProtected")
+		var old *string
+		cfg := mig.Config
+		if err := queryValue(ctx, tx, &old, fmt.Sprintf(SQLScriptProtected, CorePackage, cfg.ScriptProtected), pkg, file.Name); err != nil {
+			return false, fmt.Errorf("check protected script: %w", err)
 		}
-		md5New := fmt.Sprintf("%x", md5.Sum(s))
-		if md5Old != nil {
-			mig.Log.V(1).Info("Skip file because it is loaded already", "file", pkgName+"/"+file.Name)
-			if *md5Old != md5New {
-				mig.Log.Info("Warning md5 changed", "file", pkgName+"/"+file.Name, "md5Old", *md5Old, "md5New", md5New)
+		sum := fmt.Sprintf("%x", md5.Sum(data))
+		if old != nil {
+			if *old != sum {
+				mig.Log.Warn("Protected script changed", "package", pkg, "file", file.Name)
+			}
+			return false, nil
+		}
+		if _, err := tx.Exec(ctx, fmt.Sprintf(SQLScriptProtect, CorePackage, cfg.ScriptProtect), pkg, file.Name, sum); err != nil {
+			return false, fmt.Errorf("protect script: %w", err)
+		}
+	}
+	mig.MessageChan <- &RunFile{Name: file.Name}
+	query := string(data)
+	if _, err := tx.Exec(ctx, query); err != nil {
+		if e, ok := errors.AsType[*pgconn.PgError](err); ok {
+			e.File = file.Name
+			pos := max(0, int(e.Position)-1)
+			chars := []rune(query)
+			e.Line = int32(strings.Count(string(chars[:min(pos, len(chars))]), "\n") + 1)
+			mig.MessageChan <- e
+		}
+		return false, err
+	}
+	_, disk := fh.(externalFile)
+	return disk, nil
+}
+
+func matches(masks []string, name string) (bool, error) {
+	matched := false
+	for _, mask := range masks {
+		pattern, exclude := strings.CutPrefix(mask, "!")
+		ok, err := path.Match(pattern, name)
+		if err != nil {
+			return false, err
+		}
+		if ok && exclude {
+			return false, nil
+		}
+		matched = matched || ok
+	}
+	return matched, nil
+}
+
+func (mig *Migrator) lookupFiles(name string, test bool) (pkgDef, error) {
+	pkg := pkgDef{Name: name, Op: CmdInit}
+	cfg := mig.Config
+	masks := cfg.InitIncludes
+	if test {
+		masks, pkg.Op = cfg.TestIncludes, CmdTest
+	}
+	err := fs.WalkDir(mig.sources.FS, name, func(filename string, d fs.DirEntry, err error) error {
+		if err != nil {
+			// unionfs v0.1.0 returns the other layer's ErrNotExist for an empty directory.
+			if d != nil && d.IsDir() && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return fs.SkipDir
 			}
 			return nil
 		}
-		_, err = tx.Exec(ctx, fmt.Sprintf(SQLScriptProtect, CorePackage, mig.Config.ScriptProtect),
-			pkgName, file.Name, md5New)
-		if err != nil {
-			return errors.Wrap(err, "SQLScriptProtect")
+		matched, err := matches(masks, d.Name())
+		if err != nil || !matched {
+			return err
 		}
-	}
-
-	// TODO: if isTest
-	//  - вызвать test_before/*set-role; set search_path*/ и test_after /*reset role; set search_path*/
-	//  - cur=cnt=0
-	mig.MessageChan <- &RunFile{Name: file.Name}
-	query := string(s)
-	_, err = tx.Exec(ctx, query)
-	if err != nil {
-		pgErr, ok := err.(*pgconn.PgError)
-		if !ok {
-			return errors.Wrap(err, "System error")
+		file := fileDef{Name: strings.TrimPrefix(filename, name+"/")}
+		if !test {
+			file.IfNewPkg, err = matches(cfg.NewIncludes, d.Name())
+			if err != nil {
+				return err
+			}
+			file.IfNewFile, err = matches(cfg.OnceIncludes, d.Name())
+			if err != nil {
+				return err
+			}
 		}
-		// PG does not know about file. Set it and calc lime no
-		pgErr.File = file.Name
-		pgErr.Line = int32(strings.Count(string([]rune(query)[:pgErr.Position]), "\n") + 1)
-		return pgErr
-	}
-	return nil
+		pkg.Files = append(pkg.Files, file)
+		return nil
+	})
+	slices.SortFunc(pkg.Files, func(a, b fileDef) int { return strings.Compare(a.Name, b.Name) })
+	return pkg, err
 }
 
-// lookup files in mig.FS
-func (mig *Migrator) lookupFiles(op string, masks []string, initMasks []string, onceMasks []string, isReverse bool, packages []string) (rv []pkgDef, err error) {
-	pkgs := append(packages[:0:0], packages...) // Copy slice. See https://github.com/go101/go101/wiki
-	if isReverse {
-		SliceReverse(pkgs)
-		mig.Log.Info("Packages", "packages", pkgs)
-	}
-	for _, pkg := range pkgs {
-		root := filepath.Join(mig.Root, pkg)
-		var files []fileDef
-		if len(masks) == 0 {
-			rv = append(rv, pkgDef{Name: pkg, Op: op, Root: root, Files: files})
-			continue
-		}
-		mig.Log.V(1).Info("Looking in pkg for masks", "pkg", pkg, "masks", masks)
-		err = fs.WalkDir(mig.FS, root, mig.walkerFunc(masks, initMasks, onceMasks, &files))
-		if err != nil {
-			return rv, errors.Wrap(err, "Walk error")
-		}
-		if len(files) > 0 {
-			mig.Log.V(1).Info("Found file(s)", "count", len(files))
-			sort.Slice(files, func(i, j int) bool {
-				return files[i].Name < files[j].Name
-			})
-			rv = append(rv, pkgDef{Name: pkg, Op: op, Root: root, Files: files})
-		} else {
-			mig.Log.Info("Package pkg does not contain", "pkg", pkg, "masks", masks)
-		}
-	}
-	return
-}
-
-// ProcessNotice receives PG notices with test metadata and plain
-// TODO: add multiprocess support?
+// ProcessNotice decodes notices from PostgreSQL and the SQL test helpers.
 func (mig *Migrator) ProcessNotice(code, message, detail string) {
 	if mig.MessageChan == nil {
 		return
@@ -388,82 +384,18 @@ func (mig *Migrator) ProcessNotice(code, message, detail string) {
 		mig.cnt, _ = strconv.Atoi(message)
 		mig.cur = 0
 		mig.MessageChan <- &TestCount{Count: mig.cnt}
-		//			notices = []pgx.Notice{}
 	case pgStatusTestOk:
 		mig.cur++
 		mig.MessageChan <- &TestOk{Current: mig.cur, Message: message}
-		//			notices = []pgx.Notice{}
 	case pgStatusTestFail:
 		mig.cur++
-		// TODO: send to channel {Type:.., Message: []string}
 		mig.MessageChan <- &TestFail{Current: mig.cur, Message: message, Detail: detail}
-		//			if len(notices) > 0 {
-		//				fmt.Println(notices)
-		//			}
-		//			notices = []pgx.Notice{}
 		mig.setNoCommit(true)
 	default:
-		//	notices = append(notices, *n)
-		mig.Log.V(1).Info("Result", "code", code, "message", message)
+		mig.Log.Debug("Result", "code", code, "message", message)
 	}
 	if mig.cur > mig.cnt && (code == pgStatusTestOk || code == pgStatusTestFail) {
 		mig.Log.Info("Wrong tests count", "got", mig.cur, "want", mig.cnt)
-	}
-}
-
-// walkerFunc walks throush filesystem and return list of files to run
-func (mig *Migrator) walkerFunc(mask []string, initMasks []string, onceMasks []string, files *[]fileDef) func(path string, d fs.DirEntry, err error) error {
-	return func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		var matched bool
-		for _, m := range mask {
-			if len(m) > 0 && m[0] == byte(33) { // "!"
-				matchedExclude, err := filepath.Match(m[1:], d.Name())
-				if err != nil {
-					return err
-				}
-				if matchedExclude {
-					return nil
-				}
-			} else if !matched {
-				matched, err = filepath.Match(m, d.Name())
-				if err != nil {
-					return err
-				}
-			}
-		}
-		if !matched {
-			return nil
-		}
-
-		def := fileDef{Name: d.Name()}
-		for _, m := range initMasks {
-			matched, err = filepath.Match(m, d.Name())
-			if err != nil {
-				return err
-			}
-			if matched {
-				def.IfNewPkg = true
-				break
-			}
-		}
-		for _, m := range onceMasks {
-			matched, err = filepath.Match(m, d.Name())
-			if err != nil {
-				return err
-			}
-			if matched {
-				def.IfNewFile = true
-				break
-			}
-		}
-		*files = append(*files, def)
-		return nil
 	}
 }
 
@@ -481,55 +413,38 @@ func (mig *Migrator) noCommit() bool {
 	return mig.doRollback
 }
 
-func (mig *Migrator) setVars(tx pgx.Tx) error {
-	ctx := context.Background()
-	mig.Log.V(1).Info("Setting vars", "vars", mig.Config.Vars)
-	var varPrefix *string // pgx.NullString
-	err := queryValue(tx, &varPrefix, SQLPgMigVar, CorePrefix)
+func (mig *Migrator) setVars(ctx context.Context, tx pgx.Tx) error {
+	mig.Log.Debug("Setting vars", "vars", mig.Config.Vars)
+	var varPrefix *string
+	err := queryValue(ctx, tx, &varPrefix, SQLPgMigVar, CorePrefix)
 	if err != nil {
-		return errors.Wrap(err, "SQLPgMigVarPrefix")
+		return fmt.Errorf("get variable prefix: %w", err)
 	}
 	if varPrefix == nil {
 		varPrefix = &mig.Config.VarsPrefix
 		_, err := tx.Exec(ctx, SQLSetVar, CorePrefix, "", *varPrefix)
 		if err != nil {
-			return errors.Wrap(err, "Set_config error")
+			return fmt.Errorf("set_config: %w", err)
 		}
 	}
 	for k, v := range mig.Config.Vars {
 		if v == "" {
 			continue
 		}
-		mig.Log.V(1).Info("Set var", "name", k, "value", v)
+		mig.Log.Debug("Set var", "name", k, "value", v)
 		_, err := tx.Exec(ctx, SQLSetVar, varPrefix, k, v)
 		if err != nil {
-			return errors.Wrap(err, "Set_config error")
+			return fmt.Errorf("set_config: %w", err)
 		}
 	}
 	return nil
 }
 
-// queryValue fills rv with single valued SQL result if present
-func queryValue(tx pgx.Tx, rv interface{}, sql string, arguments ...interface{}) error {
-	rows, err := tx.Query(context.Background(), sql, arguments...)
-	if err != nil {
-		return err
+// queryValue leaves dst unchanged when no row exists.
+func queryValue(ctx context.Context, tx pgx.Tx, dst any, query string, args ...any) error {
+	err := tx.QueryRow(ctx, query, args...).Scan(dst)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
 	}
-	defer rows.Close()
-	if rows.Next() {
-		err = rows.Scan(rv)
-		if err != nil {
-			return errors.Wrap(err, "Incompartible value returned")
-		}
-	}
-	return nil
-}
-
-// SliceReverse replace the contents of a slice with the same elements but in reverse order
-// See https://github.com/golang/go/wiki/SliceTricks#reversing
-func SliceReverse(pkgs []string) {
-	for i := len(pkgs)/2 - 1; i >= 0; i-- {
-		opp := len(pkgs) - 1 - i
-		pkgs[i], pkgs[opp] = pkgs[opp], pkgs[i]
-	}
+	return err
 }

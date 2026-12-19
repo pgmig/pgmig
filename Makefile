@@ -4,20 +4,22 @@
 
 SHELL          = /bin/sh
 CFG           ?= .env
-PRG           ?= $(shell basename $$PWD)
+PRG           ?= pgmig
 PKGS          ?= pgmig
 
 # -----------------------------------------------------------------------------
 # Build config
 
 GO            ?= go
+GOLANGCI_LINT ?= $(or $(shell command -v golangci-lint),$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0)
 SOURCES        = $(shell find . -maxdepth 3 -mindepth 1 -name '*.go'  -printf '%p\n')
 APP_VERSION   ?= $(shell git describe --tags --always)
-GOLANG_VERSION = 1.15.5-alpine3.12
+LDFLAGS       ?= -s -w -X main.version=$(APP_VERSION)
+GOLANG_VERSION = 1.26-alpine
 
-OS            ?= linux
-ARCH          ?= amd64
-ALLARCH       ?= "linux/amd64 linux/386 darwin/386 windows/amd64"
+OS            ?= $(shell $(GO) env GOOS)
+ARCH          ?= $(shell $(GO) env GOARCH)
+ALLARCH       ?= "linux/amd64 linux/386 darwin/arm64 windows/amd64"
 DIRDIST       ?= dist
 
 # Path to golang package docs
@@ -88,14 +90,14 @@ PG_NETWORK=$(PG_NETWORK)
 endef
 export CONFIG_DEFAULT
 
--include $(CFG)
+-include $(wildcard $(CFG))
 export
 
 #.EXPORT_ALL_VARIABLES:
 
 # -----------------------------------------------------------------------------
 
-.PHONY: all gen doc build-standalone coverage cov-html build test lint fmt vet vendor up down build-docker clean-docker
+.PHONY: all gen gen-sql build-all config.md Makefile.env doc build-standalone coverage cov-html build test lint fmt vet vendor up down build-docker clean-docker
 
 # default: show target list
 all: help
@@ -104,35 +106,40 @@ all: help
 ## Compile operations
 #:
 
-## Generate mocks
-gen:
-	$(GO) generate ./...
+## Generate metadata before compiling the embedded SQL package
+gen-sql:
+	@test -f sql/pgmig/20_pkg.sql || git submodule update --init sql/pgmig
+	$(GO) generate ./sql
+
+## Generate SQL metadata and test mocks
+gen: gen-sql
+	$(GO) generate .
+
+## Check and build the CLI
+build-all: vet lint test build
 
 ## Format go sources
 fmt:
 	$(GO) fmt ./...
 
 ## Run vet
-vet:
+vet: gen-sql
 	$(GO) vet ./...
 
 ## run linters
-lint:
+lint: gen-sql
 	golint ./...
-	golangci-lint run ./...
+	$(GOLANGCI_LINT) run ./...
 
-## Run tests and fill coverage.out
-test: clean coverage.out
-
-# internal target
-coverage.out: $(SOURCES)
-	$(GO) test -tags test -race -covermode=atomic -coverprofile=$@ ./...
+## Run tests with race detection and coverage
+test: gen-sql
+	$(GO) test -race -count=1 -tags test -covermode=atomic -coverprofile=coverage.out ./...
 
 ## run tests that use services from docker-compose.yml
 test-docker: up-pg test-d down-pg
 
 test-d: export TEST_DSN_PG=postgres://
-test-d: clean coverage.out
+test-d: test
 
 #pgmig:secret@localhost:$(TEST_PG_PORT)/pgmig_test?sslmode=disable
 
@@ -143,47 +150,52 @@ down-pg:
 	@$(MAKE) -s down
 
 ## Open coverage report in browser
-cov-html: coverage.out
+cov-html: test
 	$(GO) tool cover -html=coverage.out
 
-## Build app
-build: $(PRG)
+## Build the CLI and regenerate the option reference
+build: config.md Makefile.env
 
-$(PRG): $(SOURCES)
-	GOOS=$(OS) GOARCH=$(ARCH) $(GO) build -v -o $@ -ldflags \
-	  "-X main.version=$(APP_VERSION)" ./cmd/$@
+$(PRG): gen-sql
+	GOOS=$(OS) GOARCH=$(ARCH) $(GO) build -o $@ -ldflags "$(LDFLAGS)" ./cmd/pgmig
+
+config.md: $(PRG)
+	@./$(PRG) --config_gen=md > $@
+
+Makefile.env: $(PRG)
+	@./$(PRG) --config_gen=mk > $@
 
 ## Build app used in docker from scratch
 build-standalone: vet lint test
 	GOOS=linux CGO_ENABLED=0 $(GO) build -a -v -o $(PRG) -ldflags \
-	  "-X main.version=$(APP_VERSION)" ./cmd/$(PRG)
+	  "$(LDFLAGS)" ./cmd/$(PRG)
 
 ## run from sources
-run:
+run: gen-sql
 	$(GO) run ./cmd/$(PRG) --debug init $(PKGS)
 
-run-%:
-	@if [ -n "$$PGMIG_TEST_ROLE" ] && [[ "$$PGMIG_TEST_ROLE" != "$$PGUSER" ]] ; then opts="--mig.var=test_role:$(PGMIG_TEST_ROLE)" ; else opts="" ; fi ; \
+run-%: gen-sql
+	@if [ -n "$$PGMIG_TEST_ROLE" ] && [ "$$PGMIG_TEST_ROLE" != "$$PGUSER" ] ; then opts="--mig.var=test_role:$(PGMIG_TEST_ROLE)" ; else opts="" ; fi ; \
 	$(GO) run -ldflags "-X main.version=$(APP_VERSION)" ./cmd/$(PRG)/ $$opts $* $(PKGS)
 
-vrun-%:
-	@if [ -n "$$PGMIG_TEST_ROLE" ] && [[ "$$PGMIG_TEST_ROLE" != "$$PGUSER" ]] ; then opts="--mig.var=test_role:$(PGMIG_TEST_ROLE)" ; else opts="" ; fi ; \
+vrun-%: gen-sql
+	@if [ -n "$$PGMIG_TEST_ROLE" ] && [ "$$PGMIG_TEST_ROLE" != "$$PGUSER" ] ; then opts="--mig.var=test_role:$(PGMIG_TEST_ROLE)" ; else opts="" ; fi ; \
 	$(GO) run ./cmd/$(PRG)/ $$opts --debug $* $(PKGS)
 
 cmd-%: build
-	@if [ -n "$$PGMIG_TEST_ROLE" ] && [[ "$$PGMIG_TEST_ROLE" != "$$PGUSER" ]] ; then opts="--mig.var=test_role:$(PGMIG_TEST_ROLE)" ; else opts="" ; fi ; \
+	@if [ -n "$$PGMIG_TEST_ROLE" ] && [ "$$PGMIG_TEST_ROLE" != "$$PGUSER" ] ; then opts="--mig.var=test_role:$(PGMIG_TEST_ROLE)" ; else opts="" ; fi ; \
 	./$(PRG) $$opts $* $(PKGS)
 
 vcmd-%: build
-	@if [ -n "$$PGMIG_TEST_ROLE" ] && [[ "$$PGMIG_TEST_ROLE" != "$$PGUSER" ]] ; then opts="--mig.var=test_role:$(PGMIG_TEST_ROLE)" ; else opts="" ; fi ; \
-	./$(PRG) $$opts --verbose $* $(PKGS)
+	@if [ -n "$$PGMIG_TEST_ROLE" ] && [ "$$PGMIG_TEST_ROLE" != "$$PGUSER" ] ; then opts="--mig.var=test_role:$(PGMIG_TEST_ROLE)" ; else opts="" ; fi ; \
+	./$(PRG) $$opts --debug $* $(PKGS)
 
-run-list-%:
-	@$(GO) run ./cmd/$(PRG)/ --verbose --mig.listonly $* $(PKGS)
+run-list-%: gen-sql
+	@$(GO) run ./cmd/$(PRG)/ --debug --mig.listonly $* $(PKGS)
 
 # ------------------------------------------------------------------------------
 ## build app for all platforms
-buildall:
+buildall: gen-sql
 	@echo "*** $@ ***"
 	@[ -d .git ] && GH=`git describe --tags` || GH=nogit ; \
 for a in "$(ALLARCH)" ; do \
@@ -271,7 +283,7 @@ docker-wait:
 db-create: docker-wait
 	@echo "*** $@ ***" ; \
 	sql="CREATE USER \"$$PGUSER\" WITH PASSWORD '$$PGPASSWORD'" ; \
-	if [ -n "$$PGMIG_TEST_ROLE" ] && [[ "$$PGMIG_TEST_ROLE" != "$$PGUSER" ]] ; then sql="$$sql IN ROLE \"$$PGMIG_TEST_ROLE\"" ; fi ; \
+	if [ -n "$$PGMIG_TEST_ROLE" ] && [ "$$PGMIG_TEST_ROLE" != "$$PGUSER" ] ; then sql="$$sql IN ROLE \"$$PGMIG_TEST_ROLE\"" ; fi ; \
 	docker exec -i $$PG_CONTAINER psql -U postgres -c "$$sql" 2> >(grep -v "already exists" >&2) || true ; \
 	docker exec -i $$PG_CONTAINER psql -U postgres -c "CREATE DATABASE \"$$PGDATABASE\" OWNER \"$$PGUSER\";" 2> >(grep -v "already exists" >&2) || db_exists=1 ; \
 
@@ -305,8 +317,7 @@ $(CFG):
 	@[ -f $@ ] || { echo "Creating default $@" ; echo "$$CONFIG_DEFAULT" > $@ ; }
 
 ## Create default config file
-config:
-	@true
+config: $(CFG)
 
 ## update docs at pkg.go.dev
 godoc:
