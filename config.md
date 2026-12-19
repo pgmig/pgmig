@@ -27,8 +27,15 @@
 | mig.var_prefix       | -                    | string | `pgmig.var.` | Transaction variable(s) prefix |
 | mig.nocommit         | -                    | bool | `false` | Do not commit work |
 | mig.listonly         | -                    | bool | `false` | Show file list and exit |
+| mig.lock-attempts    | -                    | int | `5` | Maximum preflight attempts |
+| mig.lock-delay       | -                    | time.Duration | `100ms` | Pause after a lock conflict |
+| mig.lock-budget      | -                    | time.Duration | `5s` | Total time allowed for preflight locks |
+| mig.lock-timeout     | -                    | time.Duration | `1s` | PostgreSQL timeout for individual lock waits |
+| mig.lock             | -                    | []string |  | Prelock a schema-qualified table in ACCESS EXCLUSIVE mode (repeatable) |
+| mig.save-plan        | -                    | string |  | Record observed table locks on a rehearsal database in a new JSON file |
+| mig.use-plan         | -                    | string |  | Validate and prelock tables from a rehearsal JSON file |
 | mig.nohooks          | -                    | bool | `false` | Do not call before/after hooks |
-| mig.hook_before      | -                    | string | `pkg_op_before` | Function called before package installation |
+| mig.hook_before      | -                    | string | `pkg_op_before` | Function called before a package operation |
 | mig.hook_after       | -                    | string | `pkg_op_after` | Function called after each package operation |
 | mig.pkg_version      | -                    | string | `pkg_version` | Func for fetching installed package version |
 | mig.script_protected | -                    | string | `script_protected` | Func for fetching md5 of protected script |

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -30,8 +31,16 @@ type Config struct {
 	NoCommit   bool              `long:"nocommit" description:"Do not commit work"`
 	ListOnly   bool              `long:"listonly" description:"Show file list and exit"`
 
+	LockAttempts int           `long:"lock-attempts" default:"5" description:"Maximum preflight attempts"`
+	LockDelay    time.Duration `long:"lock-delay" default:"100ms" description:"Pause after a lock conflict"`
+	LockBudget   time.Duration `long:"lock-budget" default:"5s" description:"Total time allowed for preflight locks"`
+	LockTimeout  time.Duration `long:"lock-timeout" default:"1s" description:"PostgreSQL timeout for individual lock waits"`
+	LockTables   []string      `long:"lock" description:"Prelock a schema-qualified table in ACCESS EXCLUSIVE mode (repeatable)"`
+	SavePlan     string        `long:"save-plan" description:"Record observed table locks on a rehearsal database in a new JSON file"`
+	UsePlan      string        `long:"use-plan" description:"Validate and prelock tables from a rehearsal JSON file"`
+
 	NoHooks    bool   `long:"nohooks" description:"Do not call before/after hooks"`
-	HookBefore string `long:"hook_before" default:"pkg_op_before" description:"Function called before package installation"`
+	HookBefore string `long:"hook_before" default:"pkg_op_before" description:"Function called before a package operation"`
 	HookAfter  string `long:"hook_after" default:"pkg_op_after" description:"Function called after each package operation"`
 
 	PkgVersion string `long:"pkg_version" default:"pkg_version" description:"Func for fetching installed package version"`
@@ -51,9 +60,10 @@ type Config struct {
 
 // Migrator holds service data
 type Migrator struct {
-	Config  *Config
-	sources sources
-	Log     *slog.Logger
+	Config      *Config
+	sources     sources
+	observation *observation
+	Log         *slog.Logger
 
 	IsTerminal  bool
 	doRollback  bool
@@ -118,12 +128,16 @@ type fileDef struct {
 	Name      string
 	IfNewPkg  bool
 	IfNewFile bool
+	data      []byte
+	disk      bool
 }
 
 type pkgDef struct {
-	Name  string
-	Op    string
-	Files []fileDef
+	Name     string
+	Op       string
+	Files    []fileDef
+	info     gitinfo.Info
+	embedded bool
 }
 
 // Run executes packages in tx and reports whether the caller should commit.
@@ -133,18 +147,33 @@ func (mig *Migrator) Run(ctx context.Context, tx pgx.Tx, command string, package
 		return false, err
 	}
 	cfg := mig.Config
+	mig.observation = nil
 	var ops []pkgDef
 	switch command {
 	case CmdInit, CmdTest, CmdDrop, CmdErase, CmdReInit:
 	default:
 		return false, fmt.Errorf("unknown command %q", command)
 	}
+	seen := make(map[string]bool)
 	for _, name := range packages {
+		if len(name) > 63 || name == "pers" || name == "public" || strings.HasPrefix(name, "pg_") {
+			return false, fmt.Errorf("invalid or reserved package name %q", name)
+		}
+		if name == CorePackage && command == CmdReInit {
+			return false, errors.New("cannot reinit the core, use init pgmig")
+		}
+		if seen[name] {
+			return false, fmt.Errorf("duplicate package %q", name)
+		}
+		seen[name] = true
 		if name == "." || !fs.ValidPath(name) || strings.Contains(name, `\`) {
 			return false, fmt.Errorf("invalid package path %q", name)
 		}
 	}
 	if command == CmdDrop || command == CmdErase || command == CmdReInit {
+		if cfg.NoHooks {
+			return false, fmt.Errorf("%s requires package hooks", command)
+		}
 		op := command
 		if command == CmdReInit {
 			op = CmdDrop
@@ -160,7 +189,7 @@ func (mig *Migrator) Run(ctx context.Context, tx pgx.Tx, command string, package
 				return false, err
 			}
 			if len(pkg.Files) == 0 {
-				if command == CmdReInit {
+				if command != CmdTest {
 					return false, fmt.Errorf("no init files for %s", name)
 				}
 				mig.Log.Info("No files found", "package", name)
@@ -187,6 +216,9 @@ func (mig *Migrator) Run(ctx context.Context, tx pgx.Tx, command string, package
 		return false, fmt.Errorf("check pgmig: %w", err)
 	}
 	mig.MessageChan <- &Status{Exists: mig.installed}
+	if err := mig.prepare(ctx, tx, command, packages, ops); err != nil {
+		return false, err
+	}
 	if len(cfg.Vars) > 0 {
 		if err := mig.setVars(ctx, tx); err != nil {
 			return false, err
@@ -199,6 +231,21 @@ func (mig *Migrator) Run(ctx context.Context, tx pgx.Tx, command string, package
 	}
 	if mig.noCommit() {
 		return false, errors.New("SQL assertions failed")
+	}
+	// A newly introduced pkg_require can refer to the old version of a
+	// provider scheduled later. Check these new edges before committing.
+	if !cfg.NoHooks && len(packages) > 1 && (command == CmdInit || command == CmdReInit) {
+		if _, err := tx.Exec(ctx, sqlOrder, packages, []string{}, CmdInit); err != nil {
+			return false, err
+		}
+	}
+	if err := mig.observe(ctx, tx); err != nil {
+		return false, err
+	}
+	if cfg.SavePlan != "" {
+		if err := mig.observation.save(cfg.SavePlan); err != nil {
+			return false, err
+		}
 	}
 	return !cfg.NoCommit && command != CmdTest, nil
 }
@@ -217,26 +264,23 @@ func (mig *Migrator) execPackage(ctx context.Context, tx pgx.Tx, pkg pkgDef) err
 	}
 
 	hooks := !cfg.NoHooks && pkg.Op != CmdTest
-	var info gitinfo.Info
-	var embedded bool
+	info := pkg.info
+	// The enum argument gets a new OID when the core is installed again
+	// on this connection. A cached statement would still bind the old OID.
 	hook := func(name string) error {
-		_, err := tx.Exec(ctx, fmt.Sprintf(SQLPkgOp, CorePackage, name), pkg.Op, pkg.Name, info.Version, info.Repository)
+		_, err := tx.Exec(ctx, fmt.Sprintf(SQLPkgOp, CorePackage, name), pgx.QueryExecModeExec, pkg.Op, pkg.Name, info.Version, info.Repository)
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 		return nil
 	}
 	if hooks && pkg.Op == CmdInit {
-		var err error
-		info, embedded, err = mig.sources.metadata(ctx, pkg.Name)
-		if err != nil {
-			return err
-		}
 		mig.MessageChan <- &NewVersion{Version: info.Version, Repo: info.Repository}
-		if pkg.Name != CorePackage || version != "" {
-			if err := hook(cfg.HookBefore); err != nil {
-				return err
-			}
+	}
+	bootstrap := pkg.Op == CmdInit && pkg.Name == CorePackage && version == ""
+	if hooks && !bootstrap {
+		if err := hook(cfg.HookBefore); err != nil {
+			return err
 		}
 	}
 
@@ -249,7 +293,10 @@ func (mig *Migrator) execPackage(ctx context.Context, tx pgx.Tx, pkg pkgDef) err
 		if err != nil {
 			return fmt.Errorf("%s: %w", file.Name, err)
 		}
-		if embedded && fromDisk {
+		if err := mig.observe(ctx, tx); err != nil {
+			return err
+		}
+		if pkg.embedded && fromDisk {
 			external = append(external, file.Name)
 		}
 	}
@@ -271,17 +318,24 @@ func (mig *Migrator) execPackage(ctx context.Context, tx pgx.Tx, pkg pkgDef) err
 	return nil
 }
 
-// execFile reports a disk override only after the SQL ran successfully.
-func (mig *Migrator) execFile(ctx context.Context, tx pgx.Tx, pkg string, file fileDef) (bool, error) {
+func (mig *Migrator) loadFile(pkg string, file *fileDef) error {
 	fh, err := mig.sources.Open(path.Join(pkg, file.Name))
 	if err != nil {
-		return false, err
+		return err
 	}
-	data, err := io.ReadAll(fh)
-	err = errors.Join(err, fh.Close())
-	if err != nil {
-		return false, err
+	file.data, err = io.ReadAll(fh)
+	_, file.disk = fh.(externalFile)
+	return errors.Join(err, fh.Close())
+}
+
+// execFile reports a disk override only after the SQL ran successfully.
+func (mig *Migrator) execFile(ctx context.Context, tx pgx.Tx, pkg string, file fileDef) (bool, error) {
+	if file.data == nil {
+		if err := mig.loadFile(pkg, &file); err != nil {
+			return false, err
+		}
 	}
+	data := file.data
 	if file.IfNewFile {
 		var old *string
 		cfg := mig.Config
@@ -291,7 +345,7 @@ func (mig *Migrator) execFile(ctx context.Context, tx pgx.Tx, pkg string, file f
 		sum := fmt.Sprintf("%x", md5.Sum(data))
 		if old != nil {
 			if *old != sum {
-				mig.Log.Warn("Protected script changed", "package", pkg, "file", file.Name)
+				return false, errors.New("protected script changed, add a new once script")
 			}
 			return false, nil
 		}
@@ -311,8 +365,7 @@ func (mig *Migrator) execFile(ctx context.Context, tx pgx.Tx, pkg string, file f
 		}
 		return false, err
 	}
-	_, disk := fh.(externalFile)
-	return disk, nil
+	return file.disk, nil
 }
 
 func matches(masks []string, name string) (bool, error) {
@@ -414,7 +467,7 @@ func (mig *Migrator) noCommit() bool {
 }
 
 func (mig *Migrator) setVars(ctx context.Context, tx pgx.Tx) error {
-	mig.Log.Debug("Setting vars", "vars", mig.Config.Vars)
+	mig.Log.Debug("Setting vars", "count", len(mig.Config.Vars))
 	var varPrefix *string
 	err := queryValue(ctx, tx, &varPrefix, SQLPgMigVar, CorePrefix)
 	if err != nil {
@@ -431,7 +484,7 @@ func (mig *Migrator) setVars(ctx context.Context, tx pgx.Tx) error {
 		if v == "" {
 			continue
 		}
-		mig.Log.Debug("Set var", "name", k, "value", v)
+		mig.Log.Debug("Set var", "name", k)
 		_, err := tx.Exec(ctx, SQLSetVar, varPrefix, k, v)
 		if err != nil {
 			return fmt.Errorf("set_config: %w", err)

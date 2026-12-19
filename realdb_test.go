@@ -87,3 +87,99 @@ func TestPackageLog(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, commit)
 }
+
+func TestProtectPackages(t *testing.T) {
+	dsn := os.Getenv("TEST_DSN_PG")
+	if dsn == "" {
+		t.Skip("set TEST_DSN_PG to an empty PostgreSQL database")
+	}
+	ctx := t.Context()
+	cfg, err := config.Defaults(Config{Root: t.TempDir()})
+	require.NoError(t, err)
+	m := New(slog.Default(), cfg, sql.New())
+	m.MessageChan = make(chan any, 1000)
+	conn, err := m.Connect(ctx, dsn)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, conn.Close(ctx)) }()
+	tx, err := conn.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, tx.Rollback(ctx)) }()
+	for _, p := range []string{"orders", "consumer"} {
+		writeFile(t, cfg.Root, p+"/gitinfo.json", fmt.Sprintf(`{"package":"%s","version":"v1.0"}`, p))
+	}
+	writeFile(t, cfg.Root, "orders/00.once.sql", "CREATE TABLE pers.orders(i int); INSERT INTO pers.orders VALUES(42)")
+	writeFile(t, cfg.Root, "consumer/00.sql", "SELECT pgmig.pkg_require('orders',1.0)")
+	run := func(cmd string, names ...string) {
+		t.Helper()
+		ok, e := m.Run(ctx, tx, cmd, names)
+		require.NoError(t, e)
+		require.True(t, ok)
+	}
+	run("init", "pgmig", "orders", "consumer")
+	snapshot := func() string {
+		t.Helper()
+		var state string
+		require.NoError(t, tx.QueryRow(ctx, `SELECT jsonb_build_array(
+ (SELECT jsonb_agg(p ORDER BY code) FROM pgmig.pkg p),
+ (SELECT jsonb_agg(l ORDER BY id) FROM pgmig.pkg_log l),
+ (SELECT jsonb_agg(d ORDER BY code) FROM pgmig.pkg_required_by d),
+ (SELECT jsonb_agg(s ORDER BY file) FROM pgmig.pkg_script_protected s),
+ (SELECT jsonb_agg(i) FROM pers.orders),to_regnamespace('orders')::oid,
+ to_regnamespace('consumer')::oid,to_regnamespace('pgmig')::oid)::text`).Scan(&state))
+		return state
+	}
+	reject := func(cmd, p, reason string) {
+		t.Helper()
+		state := snapshot()
+		_, e := tx.Exec(ctx, "SAVEPOINT attempt")
+		require.NoError(t, e)
+		ok, e := m.Run(ctx, tx, cmd, []string{p})
+		require.ErrorContains(t, e, reason, cmd+" "+p)
+		require.False(t, ok)
+		_, e = tx.Exec(ctx, "ROLLBACK TO attempt")
+		require.NoError(t, e)
+		require.Equal(t, state, snapshot())
+	}
+	reject("drop", "pgmig", "required")
+	reject("erase", "pgmig", "required")
+	reject("reinit", "pgmig", "init pgmig")
+	reject("drop", "orders", "consumer")
+	reject("erase", "orders", "consumer")
+	run("drop", "orders", "consumer")
+	reject("drop", "pgmig", "history")
+	run("init", "pgmig", "orders")
+
+	sqlExec := func(q string) {
+		t.Helper()
+		_, e := tx.Exec(ctx, q)
+		require.NoError(t, e)
+	}
+	sqlExec("CREATE TYPE orders.color AS ENUM ('red'); ALTER TABLE pers.orders ADD color orders.color DEFAULT 'red'; ALTER TABLE pers.orders ALTER color DROP DEFAULT")
+	reject("drop", "orders", "pers.orders")
+	sqlExec("ALTER TABLE pers.orders DROP color; CREATE TABLE orders.states(id int PRIMARY KEY); INSERT INTO orders.states VALUES(42); ALTER TABLE pers.orders ADD FOREIGN KEY(i) REFERENCES orders.states")
+	reject("erase", "orders", "pers.orders")
+	sqlExec("ALTER TABLE pers.orders DROP CONSTRAINT orders_i_fkey; CREATE VIEW pers.v AS SELECT * FROM orders.states; CREATE VIEW pers.v2 AS TABLE pers.v")
+	reject("drop", "orders", "pers.v")
+	sqlExec("DROP VIEW pers.v2,pers.v; CREATE TABLE orders.docs(id serial primary key, info text); CREATE VIEW orders.d AS SELECT * FROM orders.docs")
+	run("drop", "orders")
+	run("init", "orders")
+	sqlExec("CREATE FUNCTION orders.cleanup(b boolean) RETURNS void LANGUAGE plpgsql AS $$ BEGIN IF b THEN DROP TABLE pers.orders; END IF; DROP SCHEMA orders CASCADE; END $$; CREATE TABLE pers.other(id int)")
+	run("drop", "orders")
+	require.Contains(t, snapshot(), "42")
+	run("init", "orders")
+	sqlExec("CREATE FUNCTION orders.cleanup(b boolean) RETURNS void LANGUAGE plpgsql AS $$ BEGIN IF b THEN DROP TABLE pers.orders; END IF; DROP SCHEMA orders CASCADE; END $$")
+	run("erase", "orders")
+	sqlExec("SELECT * FROM pers.other")
+	var gone bool
+	require.NoError(t, tx.QueryRow(ctx, "SELECT to_regclass('pers.orders') IS NULL AND NOT EXISTS(SELECT FROM pgmig.pkg_script_protected)").Scan(&gone))
+	require.True(t, gone)
+	run("drop", "pgmig")
+	sqlExec("SELECT * FROM pers.other")
+	run("init", "pgmig")
+	sqlExec("CREATE TABLE pers.orders(i int); CREATE VIEW public.other_check AS TABLE pers.other")
+	reject("erase", "pgmig", "other_check")
+	sqlExec("DROP VIEW public.other_check")
+	run("erase", "pgmig")
+	require.NoError(t, tx.QueryRow(ctx, "SELECT to_regnamespace('pers') IS NULL AND to_regnamespace('pgmig') IS NULL").Scan(&gone))
+	require.True(t, gone)
+}

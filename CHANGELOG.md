@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Bundle pgmig-sql v0.35. Update older SQL cores with `init pgmig`.
+- Use `init` for upgrades. Validate package order, dependencies and once
+  checksums. Check removal hooks and reject `reinit pgmig` and destructive
+  commands with disabled hooks.
+- Plan and retry preflight locks, limit unexpected waits and support explicit
+  tables and optional rehearsal files with `--mig.save-plan` and `--mig.use-plan`.
+- Exercise upgrades, rollback and concurrent clients in the PostgreSQL 17 job.
+
 ## [v0.36.0](https://github.com/pgmig/pgmig/compare/v0.35.2...v0.36.0) — 2026-12-19
 
 - Bundled pgmig-sql v0.34. Each installation of an embedded package records

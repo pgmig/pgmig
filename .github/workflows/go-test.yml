@@ -34,3 +34,12 @@ jobs:
         env:
           TEST_DSN_PG: postgres://postgres:pgmig_test@localhost:5432/pgmig_test?sslmode=disable
         run: make vet test build
+      - name: Compare fresh installation, upgrade and repeat with PostgreSQL 17
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: 5432
+          PGUSER: postgres
+          PGPASSWORD: pgmig_test
+          PGSSLMODE: disable
+          PG_SERVICE_ID: ${{ job.services.postgres.id }}
+        run: bash testdata/upgrade/run.sh ./pgmig
